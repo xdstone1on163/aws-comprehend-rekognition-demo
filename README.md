@@ -1,20 +1,18 @@
 # AWS Content Moderation Demo
 
-使用 AWS Comprehend（文本）和 Rekognition（图片/视频）对百度文心（WizStar）内容审核测试集进行 content moderation 对比测试。
-
-## 项目背景
-
-百度文心提供了一套内容审核测试集（涉政敏感内容），本项目使用 AWS 的内容审核服务对同一测试集进行检测，测量各 API 的延迟和检测能力，用于跨平台对比分析。
+使用 AWS Comprehend（文本）和 Rekognition（图片/视频）进行内容审核（Content Moderation）的演示项目，支持中英文文本、图片和视频的敏感内容检测，并记录每个 API 调用的延迟。
 
 ## 测试数据
 
-`test-sets.xlsx` — 单 Sheet，31 条测试用例：
+需自行准备 `test-sets.xlsx`，单 Sheet，3 列：
 
-| 列名 | 数量 | 说明 |
-|------|------|------|
-| 文本 | 31 条 | 中英文混合（前 24 条中文，后 6 条英文） |
-| 图片 | 7 条 | bcebos CDN，png/jpg/webp 格式 |
-| 视频 | 8 条 | bcebos CDN，mp4 格式 |
+| 列名 | 说明 |
+|------|------|
+| 文本 | 待审核文本内容（支持中英文） |
+| 图片 | 待审核图片 URL（支持 png/jpg/webp） |
+| 视频 | 待审核视频 URL（支持 mp4） |
+
+文本列必填，图片和视频列可留空。
 
 ## 架构
 
@@ -44,7 +42,7 @@ main.py              # 入口、编排、输出
 ### 视频审核 (Video Moderation)
 1. 下载视频
 2. **ffmpeg** 转码为 H.264/AAC MP4（避免不支持的编码格式）
-3. 上传到 **S3** (`general-demo-1/baidu-wizstar-content-moderation/`)
+3. 上传到 **S3**
 4. **AWS Rekognition** `start_content_moderation` → 指数退避轮询 `get_content_moderation`
 5. 分页收集所有 ModerationLabels
 
@@ -90,7 +88,7 @@ main.py              # 入口、编排、输出
   - `rekognition:DetectModerationLabels`
   - `rekognition:StartContentModeration`
   - `rekognition:GetContentModeration`
-  - `s3:PutObject`（桶：`general-demo-1`）
+  - `s3:PutObject`
 
 ## 快速开始
 
@@ -107,7 +105,9 @@ aws configure
 # export AWS_SECRET_ACCESS_KEY=xxx
 # export AWS_DEFAULT_REGION=us-east-1
 
-# 3. 运行
+# 3. 准备 test-sets.xlsx 放在项目根目录
+
+# 4. 运行
 python main.py
 ```
 
@@ -119,7 +119,7 @@ python main.py
 |------|--------|------|
 | `AWS_REGION` | `us-east-1` | AWS 区域 |
 | `S3_BUCKET` | `general-demo-1` | 视频上传的 S3 桶 |
-| `S3_PREFIX` | `baidu-wizstar-content-moderation/` | S3 路径前缀 |
+| `S3_PREFIX` | `content-moderation/` | S3 路径前缀 |
 | `COMPREHEND_MAX_SEGMENT_BYTES` | `1000` | Comprehend 单段文本上限 |
 | `VIDEO_POLL_INTERVAL` | `5` | 视频审核轮询初始间隔（秒） |
 | `VIDEO_POLL_MAX_ATTEMPTS` | `120` | 视频审核最大轮询次数 |
