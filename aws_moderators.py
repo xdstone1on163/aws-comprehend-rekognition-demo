@@ -3,6 +3,7 @@
 import re
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 from config import (
@@ -17,6 +18,7 @@ from utils import (
     chunk_text_by_bytes,
     convert_webp_to_jpeg,
     download_media,
+    get_video_duration,
     timed_call,
     transcode_video_h264,
 )
@@ -46,8 +48,10 @@ class ImageModerationResult:
     image_url: str
     download_time_sec: float
     moderation_time_sec: float
+    celebrity_time_sec: float
     image_size_bytes: int
     labels: list[dict]
+    celebrities: list[dict]
     error: str | None = None
 
 
@@ -55,12 +59,15 @@ class ImageModerationResult:
 class VideoModerationResult:
     row_index: int
     video_url: str
+    video_duration_sec: float
     download_time_sec: float
     transcode_time_sec: float
     upload_time_sec: float
     moderation_time_sec: float
+    celebrity_time_sec: float
     video_size_bytes: int
     labels: list[dict]
+    celebrities: list[dict]
     s3_key: str
     error: str | None = None
 
@@ -174,13 +181,14 @@ def moderate_text(clients: dict, row_index: int, text: str) -> TextModerationRes
 def moderate_image(
     clients: dict, row_index: int, image_url: str
 ) -> ImageModerationResult:
-    """Download image and run Rekognition moderation labels."""
+    """Download image, run moderation labels + celebrity recognition."""
     dl = timed_call(download_media, image_url)
     if dl.error:
         return ImageModerationResult(
             row_index=row_index, image_url=image_url,
             download_time_sec=dl.elapsed_seconds, moderation_time_sec=0,
-            image_size_bytes=0, labels=[], error=f"Download failed: {dl.error}",
+            celebrity_time_sec=0, image_size_bytes=0, labels=[], celebrities=[],
+            error=f"Download failed: {dl.error}",
         )
 
     image_bytes = dl.result
@@ -192,7 +200,8 @@ def moderate_image(
             return ImageModerationResult(
                 row_index=row_index, image_url=image_url,
                 download_time_sec=dl.elapsed_seconds, moderation_time_sec=0,
-                image_size_bytes=len(image_bytes), labels=[],
+                celebrity_time_sec=0, image_size_bytes=len(image_bytes),
+                labels=[], celebrities=[],
                 error=f"WebP conversion failed: {conv.error}",
             )
         image_bytes = conv.result
@@ -203,10 +212,11 @@ def moderate_image(
         return ImageModerationResult(
             row_index=row_index, image_url=image_url,
             download_time_sec=dl.elapsed_seconds, moderation_time_sec=0,
-            image_size_bytes=size, labels=[],
+            celebrity_time_sec=0, image_size_bytes=size, labels=[], celebrities=[],
             error=f"Image too large: {size} bytes (max 5MB)",
         )
 
+    # 1. Moderation labels
     def _detect():
         resp = clients["rekognition"].detect_moderation_labels(
             Image={"Bytes": image_bytes}
@@ -222,14 +232,29 @@ def moderate_image(
         return ImageModerationResult(
             row_index=row_index, image_url=image_url,
             download_time_sec=dl.elapsed_seconds, moderation_time_sec=det.elapsed_seconds,
-            image_size_bytes=size, labels=[],
+            celebrity_time_sec=0, image_size_bytes=size, labels=[], celebrities=[],
             error=f"Detection failed: {det.error}",
         )
+
+    # 2. Celebrity recognition
+    def _recognize_celebrities():
+        resp = clients["rekognition"].recognize_celebrities(
+            Image={"Bytes": image_bytes}
+        )
+        return [
+            {"Name": c["Name"], "Confidence": round(c.get("MatchConfidence", 0), 2),
+             "Urls": c.get("Urls", [])}
+            for c in resp.get("CelebrityFaces", [])
+        ]
+
+    cel = timed_call(_recognize_celebrities)
 
     return ImageModerationResult(
         row_index=row_index, image_url=image_url,
         download_time_sec=dl.elapsed_seconds, moderation_time_sec=det.elapsed_seconds,
-        image_size_bytes=size, labels=det.result,
+        celebrity_time_sec=cel.elapsed_seconds, image_size_bytes=size,
+        labels=det.result,
+        celebrities=cel.result if not cel.error else [],
     )
 
 
@@ -241,22 +266,24 @@ def moderate_video(
     dl = timed_call(download_media, video_url)
     if dl.error:
         return VideoModerationResult(
-            row_index=row_index, video_url=video_url,
+            row_index=row_index, video_url=video_url, video_duration_sec=0,
             download_time_sec=dl.elapsed_seconds, transcode_time_sec=0,
-            upload_time_sec=0, moderation_time_sec=0, video_size_bytes=0,
-            labels=[], s3_key="", error=f"Download failed: {dl.error}",
+            upload_time_sec=0, moderation_time_sec=0, celebrity_time_sec=0,
+            video_size_bytes=0, labels=[], celebrities=[], s3_key="",
+            error=f"Download failed: {dl.error}",
         )
 
     video_bytes = dl.result
+    duration = get_video_duration(video_bytes)
 
     # Transcode to H.264 to avoid "Unsupported codec/format" errors
     tc = timed_call(transcode_video_h264, video_bytes)
     if tc.error:
         return VideoModerationResult(
-            row_index=row_index, video_url=video_url,
+            row_index=row_index, video_url=video_url, video_duration_sec=duration,
             download_time_sec=dl.elapsed_seconds, transcode_time_sec=tc.elapsed_seconds,
-            upload_time_sec=0, moderation_time_sec=0,
-            video_size_bytes=len(video_bytes), labels=[], s3_key="",
+            upload_time_sec=0, moderation_time_sec=0, celebrity_time_sec=0,
+            video_size_bytes=len(video_bytes), labels=[], celebrities=[], s3_key="",
             error=f"Transcode failed: {tc.error}",
         )
     video_bytes = tc.result
@@ -274,22 +301,20 @@ def moderate_video(
     up = timed_call(_upload)
     if up.error:
         return VideoModerationResult(
-            row_index=row_index, video_url=video_url,
+            row_index=row_index, video_url=video_url, video_duration_sec=duration,
             download_time_sec=dl.elapsed_seconds, transcode_time_sec=tc.elapsed_seconds,
             upload_time_sec=up.elapsed_seconds, moderation_time_sec=0,
-            video_size_bytes=size, labels=[], s3_key=s3_key,
-            error=f"S3 upload failed: {up.error}",
+            celebrity_time_sec=0, video_size_bytes=size, labels=[], celebrities=[],
+            s3_key=s3_key, error=f"S3 upload failed: {up.error}",
         )
 
-    # 3. Start content moderation + poll
+    # 3. Content moderation + Celebrity recognition (parallel async jobs)
+    s3_video = {"S3Object": {"Bucket": S3_BUCKET, "Name": s3_key}}
+
     def _moderate():
         rek = clients["rekognition"]
-        start_resp = rek.start_content_moderation(
-            Video={"S3Object": {"Bucket": S3_BUCKET, "Name": s3_key}}
-        )
-        job_id = start_resp["JobId"]
+        job_id = rek.start_content_moderation(Video=s3_video)["JobId"]
 
-        # Exponential backoff polling
         interval = VIDEO_POLL_INTERVAL
         for _ in range(VIDEO_POLL_MAX_ATTEMPTS):
             time.sleep(interval)
@@ -298,7 +323,6 @@ def moderate_video(
 
             if status == "SUCCEEDED":
                 all_labels = []
-                # Collect labels from first page
                 for item in resp.get("ModerationLabels", []):
                     ml = item.get("ModerationLabel", {})
                     all_labels.append({
@@ -307,7 +331,6 @@ def moderate_video(
                         "Confidence": round(ml.get("Confidence", 0), 2),
                         "ParentName": ml.get("ParentName", ""),
                     })
-                # Handle pagination
                 next_token = resp.get("NextToken")
                 while next_token:
                     resp = rek.get_content_moderation(
@@ -328,27 +351,71 @@ def moderate_video(
                 raise RuntimeError(
                     f"Video moderation failed: {resp.get('StatusMessage', 'unknown')}"
                 )
-
-            # Exponential backoff capped at 30s
             interval = min(interval * 1.5, 30)
 
         raise TimeoutError(
             f"Video moderation timed out after {VIDEO_POLL_MAX_ATTEMPTS} attempts"
         )
 
-    mod = timed_call(_moderate)
-    if mod.error:
-        return VideoModerationResult(
-            row_index=row_index, video_url=video_url,
-            download_time_sec=dl.elapsed_seconds, transcode_time_sec=tc.elapsed_seconds,
-            upload_time_sec=up.elapsed_seconds, moderation_time_sec=mod.elapsed_seconds,
-            video_size_bytes=size, labels=[], s3_key=s3_key,
-            error=f"Moderation failed: {mod.error}",
-        )
+    def _celebrity():
+        rek = clients["rekognition"]
+        job_id = rek.start_celebrity_recognition(Video=s3_video)["JobId"]
+
+        interval = VIDEO_POLL_INTERVAL
+        for _ in range(VIDEO_POLL_MAX_ATTEMPTS):
+            time.sleep(interval)
+            resp = rek.get_celebrity_recognition(JobId=job_id, SortBy="TIMESTAMP")
+            status = resp["JobStatus"]
+
+            if status == "SUCCEEDED":
+                all_celebs = []
+                for item in resp.get("Celebrities", []):
+                    cel = item.get("Celebrity", {})
+                    if cel.get("Name"):
+                        all_celebs.append({
+                            "Timestamp": item.get("Timestamp", 0),
+                            "Name": cel["Name"],
+                            "Confidence": round(cel.get("Confidence", 0), 2),
+                            "Urls": cel.get("Urls", []),
+                        })
+                next_token = resp.get("NextToken")
+                while next_token:
+                    resp = rek.get_celebrity_recognition(
+                        JobId=job_id, SortBy="TIMESTAMP", NextToken=next_token
+                    )
+                    for item in resp.get("Celebrities", []):
+                        cel = item.get("Celebrity", {})
+                        if cel.get("Name"):
+                            all_celebs.append({
+                                "Timestamp": item.get("Timestamp", 0),
+                                "Name": cel["Name"],
+                                "Confidence": round(cel.get("Confidence", 0), 2),
+                                "Urls": cel.get("Urls", []),
+                            })
+                    next_token = resp.get("NextToken")
+                return all_celebs
+
+            if status == "FAILED":
+                raise RuntimeError(
+                    f"Celebrity recognition failed: {resp.get('StatusMessage', 'unknown')}"
+                )
+            interval = min(interval * 1.5, 30)
+
+        raise TimeoutError("Celebrity recognition timed out")
+
+    # Launch both jobs in parallel threads
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        mod_future = pool.submit(timed_call, _moderate)
+        cel_future = pool.submit(timed_call, _celebrity)
+        mod = mod_future.result()
+        cel = cel_future.result()
 
     return VideoModerationResult(
-        row_index=row_index, video_url=video_url,
+        row_index=row_index, video_url=video_url, video_duration_sec=duration,
         download_time_sec=dl.elapsed_seconds, transcode_time_sec=tc.elapsed_seconds,
         upload_time_sec=up.elapsed_seconds, moderation_time_sec=mod.elapsed_seconds,
-        video_size_bytes=size, labels=mod.result, s3_key=s3_key,
+        celebrity_time_sec=cel.elapsed_seconds, video_size_bytes=size,
+        labels=mod.result or [], celebrities=cel.result or [],
+        s3_key=s3_key,
+        error=mod.error or cel.error or None,
     )

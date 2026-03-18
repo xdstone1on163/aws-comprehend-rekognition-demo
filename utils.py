@@ -103,6 +103,27 @@ def convert_webp_to_jpeg(image_bytes: bytes) -> bytes:
     return buf.getvalue()
 
 
+def get_video_duration(video_bytes: bytes) -> float:
+    """Get video duration in seconds via ffprobe. Returns 0.0 on failure."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        in_path = Path(tmpdir) / "probe.mp4"
+        in_path.write_bytes(video_bytes)
+        result = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(in_path),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        try:
+            return round(float(result.stdout.strip()), 2)
+        except (ValueError, AttributeError):
+            return 0.0
+
+
 def transcode_video_h264(video_bytes: bytes) -> bytes:
     """Transcode video to H.264/AAC MP4 via ffmpeg. Returns new bytes."""
     with tempfile.TemporaryDirectory() as tmpdir:

@@ -17,10 +17,10 @@
 ## 架构
 
 ```
-config.py            # AWS 配置常量、客户端工厂
-utils.py             # 计时封装、文本分块、媒体下载、格式转换
+config.py            # AWS 配置常量、客户端工厂、并发/类别配置
+utils.py             # 计时封装、文本分块、媒体下载、格式转换、视频时长探测
 aws_moderators.py    # 三类审核核心逻辑（文本/图片/视频）
-main.py              # 入口、编排、输出
+main.py              # 入口、并发编排、输出
 ```
 
 ## AWS 服务调用链
@@ -37,14 +37,14 @@ main.py              # 入口、编排、输出
 ### 图片审核 (Image Moderation)
 1. 下载图片
 2. WebP 格式自动转换为 JPEG（Rekognition 不支持 WebP）
-3. **AWS Rekognition** `detect_moderation_labels`
+3. **AWS Rekognition** `detect_moderation_labels` + `recognize_celebrities`
 
 ### 视频审核 (Video Moderation)
-1. 下载视频
+1. 下载视频，用 **ffprobe** 提取原始时长
 2. **ffmpeg** 转码为 H.264/AAC MP4（避免不支持的编码格式）
 3. 上传到 **S3**
-4. **AWS Rekognition** `start_content_moderation` → 指数退避轮询 `get_content_moderation`
-5. 分页收集所有 ModerationLabels
+4. **AWS Rekognition** `start_content_moderation` + `start_celebrity_recognition`（并行）→ 指数退避轮询
+5. 分页收集所有 ModerationLabels 和 Celebrities
 
 ## 输出
 
@@ -52,42 +52,18 @@ main.py              # 入口、编排、输出
 |------|------|
 | `results.json` | 结构化结果（每条记录的详细审核数据、耗时、错误信息） |
 | `summary.txt` | 终端表格的纯文本副本，便于快速查阅 |
-
-### 终端输出示例
-
-```
-========== TEXT MODERATION (31 rows) ==========
- Row | Lang | Chunks | Translate(s) | Moderate(s) | Toxicity | Top Label
-   0 |  zh  |   2    |    0.413     |    0.324    |   0.09   | INSULT
-  ...
-
-========== IMAGE MODERATION (7 rows) ==========
- Row | Download(s) | Moderate(s) | Size(KB) | Labels
-   0 |    0.875    |    1.475    |    30    | None
-  ...
-
-========== VIDEO MODERATION (8 rows) ==========
- Row | Download(s) | Transcode(s) | Upload(s) | Moderate(s) | Size(MB) | Labels
-   0 |    4.327    |    1.234     |   2.527   |   13.299    |   0.6    | 0 labels
-  ...
-
-========== TIMING SUMMARY ==========
- Category | Count | Success | Avg API(s) | Avg Total(s)
- Text     |   31  |    28   |    0.342   |    0.523
- Image    |    7  |     6   |    1.204   |    1.727
- Video    |    8  |     7   |   45.230   |   48.623
-```
+| `summary.xlsx` | Excel 版本，含 Text/Image/Video/Summary 四个 Sheet |
 
 ## 环境要求
 
 - Python 3.11+
-- ffmpeg（视频转码）
+- ffmpeg / ffprobe（视频转码和时长探测）
 - AWS 凭证（需要以下服务权限）：
   - `translate:TranslateText`
   - `comprehend:DetectToxicContent`
-  - `rekognition:DetectModerationLabels`
-  - `rekognition:StartContentModeration`
-  - `rekognition:GetContentModeration`
+  - `rekognition:DetectModerationLabels`, `RecognizeCelebrities`
+  - `rekognition:StartContentModeration`, `GetContentModeration`
+  - `rekognition:StartCelebrityRecognition`, `GetCelebrityRecognition`
   - `s3:PutObject`
 
 ## 快速开始
@@ -113,7 +89,34 @@ python main.py
 
 ## 配置
 
-关键常量在 `config.py` 中：
+所有配置通过环境变量覆盖，无需改代码。
+
+### 运行类别
+
+```bash
+# 默认：全部运行
+python main.py
+
+# 只运行文本审核
+RUN_CATEGORIES=text python main.py
+
+# 只运行图片和视频
+RUN_CATEGORIES=image,video python main.py
+```
+
+### 并发控制
+
+每类审核内部可并发执行，三类之间串行。设为 1 退回顺序模式。
+
+```bash
+# 默认值
+CONCURRENCY_TEXT=8 CONCURRENCY_IMAGE=4 CONCURRENCY_VIDEO=2 python main.py
+
+# 示例：只跑视频，8 并发
+RUN_CATEGORIES=video CONCURRENCY_VIDEO=8 python main.py
+```
+
+### 其他常量
 
 | 常量 | 默认值 | 说明 |
 |------|--------|------|
@@ -124,9 +127,17 @@ python main.py
 | `VIDEO_POLL_INTERVAL` | `5` | 视频审核轮询初始间隔（秒） |
 | `VIDEO_POLL_MAX_ATTEMPTS` | `120` | 视频审核最大轮询次数 |
 
+## 计时指标
+
+- **Avg API(s)**: 纯 AWS API 调用平均耗时（不含下载/转码/上传）
+- **Avg Total(s)**: 单条记录的全链路平均耗时
+- **Wall Clock(s)**: 该类审核的整体挂钟时间（并发模式下 < Sum Total）
+- **Speedup**: Sum Total / Wall Clock，量化并发加速倍率
+
 ## 已知限制
 
 - Comprehend `detect_toxic_content` 仅支持英文，中文依赖翻译质量
 - Rekognition 不支持 WebP 图片，需转换为 JPEG
 - 部分视频编码格式 Rekognition 不支持，需 ffmpeg 转码为 H.264
 - 视频审核为异步操作，单个视频可能需要数十秒到数分钟
+- 并发模式下每个线程创建独立的 boto3 Session（避免 SSL 层 segfault）
